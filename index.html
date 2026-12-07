@@ -54,6 +54,7 @@ th{font-size:12px;color:var(--mut)}
 .empty{text-align:center;color:var(--mut);padding:24px}
 .auth-wrap{max-width:400px;margin:60px auto}
 .time-tag{font-size:11px;color:var(--mut);margin-top:2px}
+.sync-err{color:var(--a)!important;font-weight:600}
 </style>
 </head>
 <body>
@@ -78,7 +79,7 @@ try {
 
 var GPS = null, tab = currentUser ? (currentUser.role === "admin" ? "today" : "myportal") : "today", date = today(), q = "", month = today().slice(0,7);
 var LBL = {P:"Present", L:"Late", A:"Absent", V:"Leave"};
-var syncMsg = "", syncing = false, loggingIn = false;
+var syncMsg = "", syncErr = false, syncing = false, loggingIn = false;
 
 function today(){
   var d = new Date();
@@ -108,6 +109,10 @@ function readCache(){
   }catch(e){}
 }
 
+function cacheLocal(){
+  try{ localStorage.setItem("attendance-v5", JSON.stringify(ST)); }catch(e){}
+}
+
 function fetchServer(cb){
   fetch(API_URL + "?t=" + Date.now())
     .then(function(r){ return r.json(); })
@@ -118,8 +123,11 @@ function fetchServer(cb){
         ST.rec = d.rec || ST.rec;
         ST.loc = d.loc || ST.loc;
         ST.accounts = Object.assign({}, ST.accounts, d.accounts || {});
+        if(cb) cb(true);
+      } else {
+        console.warn("Unexpected server response", res);
+        if(cb) cb(false);
       }
-      if(cb) cb(true);
     })
     .catch(function(err){
       console.warn("Fetch error", err);
@@ -130,7 +138,11 @@ function fetchServer(cb){
 function load(){
   readCache();
   finishLoading();
-  fetchServer(function(){ refresh(); });
+  fetchServer(function(){
+    // Re-apply any change made while the first fetch was in flight
+    queue.forEach(function(f){ f(ST); });
+    refresh();
+  });
 }
 
 function finishLoading(){
@@ -149,40 +161,90 @@ function refresh(){
   if(b && p) b.value = p;
 }
 
+/* ---------- Saving (safe merge) ----------
+   Every change goes through commit(apply). Before uploading, the app pulls
+   the latest data from the server and re-applies only your queued changes on
+   top of it, so one device doesn't wipe out another device's marks.
+   apply(S) must SET values (not toggle them) so it can safely run twice. */
+
+var queue = [], flushing = false;
+
+function commit(apply){
+  apply(ST);
+  queue.push(apply);
+  cacheLocal();
+  render();
+  flush();
+}
+
+function flush(){
+  if(flushing || !queue.length) return;
+  flushing = true;
+  syncMsg = "Saving…"; syncErr = false; refresh();
+  fetchServer(function(ok){
+    if(!ok) return finishSave(false);
+    queue.forEach(function(f){ f(ST); });
+    var n = queue.length;
+    fetch(API_URL, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(ST)
+    })
+      .then(function(r){
+        if(!r.ok) throw new Error("HTTP " + r.status);
+        return r.text();
+      })
+      .then(function(t){
+        var res; try{ res = JSON.parse(t); }catch(e){}
+        if(res && res.status === "error") throw new Error(res.message || "Server rejected save");
+        queue.splice(0, n);
+        finishSave(true);
+      })
+      .catch(function(err){
+        console.error("Save error:", err);
+        finishSave(false);
+      });
+  });
+}
+
+function finishSave(ok){
+  flushing = false;
+  cacheLocal();
+  syncErr = !ok;
+  syncMsg = ok ? "Saved at " + currentTimeStr() : "Not saved. Tap Sync to retry";
+  refresh();
+  if(ok && queue.length) flush();
+}
+
 function syncNow(){
+  if(queue.length){ flush(); return; }
   if(syncing) return;
   syncing = true;
-  syncMsg = "Syncing…";
+  syncMsg = "Syncing…"; syncErr = false;
   refresh();
   fetchServer(function(ok){
     syncing = false;
     if(ok){
       syncMsg = "Synced at " + currentTimeStr();
-      try{ localStorage.setItem("attendance-v5", JSON.stringify(ST)); }catch(e){}
+      cacheLocal();
     } else {
+      syncErr = true;
       syncMsg = "Sync failed. Check internet or script URL";
     }
     refresh();
   });
 }
 
-function save(){
-  try {
-    localStorage.setItem("attendance-v5", JSON.stringify(ST));
-  }catch(e){}
-
-  fetch(API_URL, {
-    method: "POST",
-    mode: "no-cors",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(ST)
-  }).catch(function(err){
-    console.error("Sync error:", err);
-  });
-}
+window.addEventListener("beforeunload", function(e){
+  if(queue.length){ e.preventDefault(); e.returnValue = ""; }
+});
 
 function esc(s){
   return String(s).replace(/[&<>"]/g, function(c){return{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]});
+}
+
+function syncLabel(){
+  return '<span class="mut'+(syncErr?' sync-err':'')+'">'+esc(syncMsg)+'</span>';
 }
 
 function getStatus(rec){
@@ -218,7 +280,7 @@ function renderAuth(){
       </div>
       <button class="pri" style="width:100%" onclick="doLogin()" ${loggingIn ? "disabled" : ""}>${loggingIn ? "Logging in..." : "Log In"}</button>
       <button class="sec" style="width:100%;margin-top:8px" onclick="syncNow()" ${syncing ? "disabled" : ""}>🔄 Sync accounts</button>
-      <div class="mut" style="text-align:center;margin-top:6px">${esc(syncMsg)}</div>
+      <div style="text-align:center;margin-top:6px">${syncLabel()}</div>
     </div>
   `;
 }
@@ -239,7 +301,7 @@ function doLogin(){
     return;
   }
 
-  // 2. Verify against server-side JavaScript (Google Apps Script) for Admin or updated accounts
+  // 2. Verify against server (Google Apps Script) for Admin or updated accounts
   loggingIn = true;
   refresh();
 
@@ -270,6 +332,7 @@ function completeLogin(username, userObj){
 }
 
 function logout(){
+  if(queue.length && !confirm("Some changes haven't been saved to the server yet. Log out anyway?")) return;
   currentUser = null;
   try {
     localStorage.removeItem("attendance-session");
@@ -339,22 +402,23 @@ function locBanner(){
 function setOffice(){
   getPos(function(err, p){
     if(err){ alert(err); return; }
-    ST.loc.lat = p.coords.latitude; ST.loc.lng = p.coords.longitude;
-    save(); render();
-    alert("Workplace location saved successfully.");
+    var lat = p.coords.latitude, lng = p.coords.longitude;
+    commit(function(S){ S.loc.lat = lat; S.loc.lng = lng; });
+    alert("Workplace location set.");
   });
 }
 
 function setRadius(v){
   v = parseInt(v, 10);
   if(!(v >= 10)) v = 100;
-  ST.loc.r = v; save(); render();
+  commit(function(S){ S.loc.r = v; });
 }
 
 function toggleLock(on){
   if(on && ST.loc.lat == null){ alert("Set workplace location first."); render(); return; }
-  ST.loc.on = on; save(); GPS = null;
-  if(on) checkLoc(); else render();
+  GPS = null;
+  commit(function(S){ S.loc.on = on; });
+  if(on) checkLoc();
 }
 
 function locSettings(){
@@ -366,43 +430,42 @@ function locSettings(){
 
 function mark(id, s){
   gate(function(){
-    var r = ST.rec[date] = ST.rec[date] || {};
-    var currentStatus = getStatus(r[id]);
-    var existingLogout = getLogoutTime(r[id]);
-
-    if(currentStatus === s) {
-      delete r[id];
-    } else {
-      r[id] = { status: s, time: currentTimeStr(), logoutTime: existingLogout };
-    }
-    save(); render();
+    var d = date;
+    var cur = ST.rec[d] && ST.rec[d][id];
+    var next = getStatus(cur) === s ? null
+      : { status: s, time: currentTimeStr(), logoutTime: getLogoutTime(cur) };
+    commit(function(S){
+      var r = S.rec[d] = S.rec[d] || {};
+      if(next) r[id] = next; else delete r[id];
+    });
   });
 }
 
 function recordLogoutTime(id){
   gate(function(){
-    var r = ST.rec[date] = ST.rec[date] || {};
-    if(!r[id]) {
+    var d = date;
+    if(!(ST.rec[d] && ST.rec[d][id])) {
       alert("Please mark attendance status first before recording logout time.");
       return;
     }
-    var st = getStatus(r[id]);
-    var tm = getTime(r[id]);
-    r[id] = { status: st, time: tm, logoutTime: currentTimeStr() };
-    save(); render();
+    var out = currentTimeStr();
+    commit(function(S){
+      var rec = S.rec[d] && S.rec[d][id];
+      if(!rec) return;
+      S.rec[d][id] = { status: getStatus(rec), time: getTime(rec), logoutTime: out };
+    });
   });
 }
 
 function markAll(){
   gate(function(){
-    var r = ST.rec[date] = ST.rec[date] || {};
-    ST.staff.forEach(function(p){
-      var currentStatus = getStatus(r[p.id]);
-      if(!currentStatus) {
-        r[p.id] = { status: "P", time: currentTimeStr(), logoutTime: "" };
-      }
+    var d = date, t = currentTimeStr();
+    commit(function(S){
+      var r = S.rec[d] = S.rec[d] || {};
+      S.staff.forEach(function(p){
+        if(!getStatus(r[p.id])) r[p.id] = { status: "P", time: t, logoutTime: "" };
+      });
     });
-    save(); render();
   });
 }
 
@@ -416,20 +479,23 @@ function addStaffAndAccount(){
   if(uname === "admin" || ST.accounts[uname]){ alert("Username already exists or is reserved."); return; }
 
   var staffId = "s" + Date.now();
-  ST.staff.push({id: staffId, name: n, role: r});
-  ST.accounts[uname] = {pass: upass, role: "staff", name: n, staffId: staffId};
-  save(); render();
-  alert("Staff member and account created successfully!");
+  commit(function(S){
+    if(!S.staff.some(function(p){ return p.id === staffId; }))
+      S.staff.push({id: staffId, name: n, role: r});
+    S.accounts[uname] = {pass: upass, role: "staff", name: n, staffId: staffId};
+  });
+  alert("Staff member and account created.");
 }
 
 function delStaff(id){
   if(!confirm("Remove this staff member, their account, and attendance records?")) return;
-  ST.staff = ST.staff.filter(function(p){ return p.id !== id; });
-  for(var u in ST.accounts){
-    if(ST.accounts[u].staffId === id) delete ST.accounts[u];
-  }
-  for(var d in ST.rec) delete ST.rec[d][id];
-  save(); render();
+  commit(function(S){
+    S.staff = S.staff.filter(function(p){ return p.id !== id; });
+    for(var u in S.accounts){
+      if(S.accounts[u].staffId === id) delete S.accounts[u];
+    }
+    for(var d in S.rec) delete S.rec[d][id];
+  });
 }
 
 /* ---------- Admin password ---------- */
@@ -490,8 +556,8 @@ function vToday(){
     var outTm = getLogoutTime(rec);
 
     var timeInfo = '';
-    if(tm) timeInfo += '<div class="time-tag">In: ' + tm + '</div>';
-    if(outTm) timeInfo += '<div class="time-tag" style="color:var(--v)">Out: ' + outTm + '</div>';
+    if(tm) timeInfo += '<div class="time-tag">In: ' + esc(tm) + '</div>';
+    if(outTm) timeInfo += '<div class="time-tag" style="color:var(--v)">Out: ' + esc(outTm) + '</div>';
 
     var logoutBtn = st ? '<button class="out" onclick="recordLogoutTime(\''+p.id+'\')">'+(outTm ? 'Update Out' : 'Clock Out')+'</button>' : '';
 
@@ -551,8 +617,8 @@ function vMyPortal(){
   var statusSummary = 'Not Marked Yet';
   if(todayStatus) {
     statusSummary = LBL[todayStatus];
-    if(todayTime) statusSummary += ' (In: ' + todayTime + ')';
-    if(todayLogout) statusSummary += ' (Out: ' + todayLogout + ')';
+    if(todayTime) statusSummary += ' (In: ' + esc(todayTime) + ')';
+    if(todayLogout) statusSummary += ' (Out: ' + esc(todayLogout) + ')';
   }
 
   var h = '<div class="card"><div class="name">My Attendance Portal: '+esc(currentUser.name)+'</div><div class="mut">Today Status: <b>'+statusSummary+'</b></div></div>';
@@ -562,7 +628,7 @@ function vMyPortal(){
 
   h += '<div class="card"><div class="name" style="margin-bottom:8px">Mark Today\'s Attendance ('+date+')</div><div class="seg">'+["P","L","A","V"].map(function(k){return '<button class="'+k+(todayStatus===k?" on":"")+'" onclick="mark(\''+staffId+"','"+k+'\')">'+LBL[k]+"</button>"}).join("")+'</div>';
   if(todayStatus) {
-    h += '<div style="margin-top:10px"><button class="pri" style="background:var(--v);width:100%" onclick="recordLogoutTime(\''+staffId+'\')">'+(todayLogout ? 'Update Clock Out Time ('+todayLogout+')' : 'Clock Out / Record Logout Time')+'</button></div>';
+    h += '<div style="margin-top:10px"><button class="pri" style="background:var(--v);width:100%" onclick="recordLogoutTime(\''+staffId+'\')">'+(todayLogout ? 'Update Clock Out Time ('+esc(todayLogout)+')' : 'Clock Out / Record Logout Time')+'</button></div>';
   }
   h += '</div>';
   return h;
@@ -570,7 +636,7 @@ function vMyPortal(){
 
 function render(){
   if(!currentUser){ renderAuth(); return; }
-  var html = '<div class="top-bar"><h1>Staff Attendance</h1><div class="row"><span class="mut">'+esc(syncMsg)+'</span><button class="sec" onclick="syncNow()" '+(syncing?"disabled":"")+'>🔄 Sync</button><button class="sec" onclick="logout()">Log out ('+esc(currentUser.name)+')</button></div></div>';
+  var html = '<div class="top-bar"><h1>Staff Attendance</h1><div class="row">'+syncLabel()+'<button class="sec" onclick="syncNow()" '+(syncing?"disabled":"")+'>🔄 Sync'+(queue.length?' ('+queue.length+')':'')+'</button><button class="sec" onclick="logout()">Log out ('+esc(currentUser.name)+')</button></div></div>';
   html += '<nav id="nav">'+renderNav()+'</nav><div id="view"></div>';
   document.getElementById("app").innerHTML = html;
 
