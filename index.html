@@ -17,6 +17,7 @@
 :root[data-theme="dark"]{--bg:#0f1216;--card:#181c22;--tx:#eceff3;--mut:#98a1ad;--bd:#2a3039;--ac:#5b8cf5;--p:#34d399;--l:#fbbf24;--a:#f87171;--v:#a78bfa;color-scheme:dark}
 html{scroll-padding-top:env(safe-area-inset-top,0px)}
 *{box-sizing:border-box}
+button,input,select{touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 .wrap{max-width:760px;margin:0 auto;padding:16px}
 h1{font-size:20px;margin:0 0 12px}
@@ -95,6 +96,15 @@ var API_URL = "https://script.google.com/macros/s/AKfycbxU52FCJyLzFqo6bBy_aEEvlS
 
 var isLoaded = false;
 
+/* ---------- Fetch with timeout ---------- */
+
+function tfetch(url, opts, ms){
+  var c = new AbortController(), t = setTimeout(function(){ c.abort(); }, ms || 15000);
+  opts = opts || {};
+  opts.signal = c.signal;
+  return fetch(url, opts).finally(function(){ clearTimeout(t); });
+}
+
 /* ---------- Loading & syncing ---------- */
 
 function readCache(){
@@ -114,7 +124,7 @@ function cacheLocal(){
 }
 
 function fetchServer(cb){
-  fetch(API_URL + "?t=" + Date.now())
+  tfetch(API_URL + "?t=" + Date.now())
     .then(function(r){ return r.json(); })
     .then(function(res){
       if(res && res.status === "success" && res.data && typeof res.data === "object"){
@@ -162,30 +172,33 @@ function refresh(){
 }
 
 /* ---------- Saving (safe merge) ----------
-   Every change goes through commit(apply). Before uploading, the app pulls
-   the latest data from the server and re-applies only your queued changes on
+   Every change goes through commit(apply). Changes made within a short
+   window are batched into one save. Before uploading, the app pulls the
+   latest data from the server and re-applies only your queued changes on
    top of it, so one device doesn't wipe out another device's marks.
    apply(S) must SET values (not toggle them) so it can safely run twice. */
 
-var queue = [], flushing = false;
+var queue = [], flushing = false, flushTimer = null;
 
 function commit(apply){
   apply(ST);
   queue.push(apply);
   cacheLocal();
   render();
-  flush();
+  clearTimeout(flushTimer);
+  flushTimer = setTimeout(flush, 800);
 }
 
 function flush(){
+  clearTimeout(flushTimer);
   if(flushing || !queue.length) return;
   flushing = true;
-  syncMsg = "Saving…"; syncErr = false; refresh();
+  syncMsg = "Saving…"; syncErr = false; updateStatus();
   fetchServer(function(ok){
     if(!ok) return finishSave(false);
     queue.forEach(function(f){ f(ST); });
     var n = queue.length;
-    fetch(API_URL, {
+    tfetch(API_URL, {
       method: "POST",
       headers: { "Content-Type": "text/plain;charset=utf-8" },
       body: JSON.stringify(ST)
@@ -212,7 +225,7 @@ function finishSave(ok){
   cacheLocal();
   syncErr = !ok;
   syncMsg = ok ? "Saved at " + currentTimeStr() : "Not saved. Tap Sync to retry";
-  refresh();
+  updateStatus();
   if(ok && queue.length) flush();
 }
 
@@ -244,7 +257,17 @@ function esc(s){
 }
 
 function syncLabel(){
-  return '<span class="mut'+(syncErr?' sync-err':'')+'">'+esc(syncMsg)+'</span>';
+  return '<span class="mut sync-lbl'+(syncErr?' sync-err':'')+'">'+esc(syncMsg)+'</span>';
+}
+
+// Light update of the status text and Sync button without rebuilding the page
+function updateStatus(){
+  document.querySelectorAll(".sync-lbl").forEach(function(el){
+    el.textContent = syncMsg;
+    el.classList.toggle("sync-err", syncErr);
+  });
+  var b = document.getElementById("syncbtn");
+  if(b) b.textContent = "🔄 Sync" + (queue.length ? " (" + queue.length + ")" : "");
 }
 
 function getStatus(rec){
@@ -281,8 +304,19 @@ function renderAuth(){
       <button class="pri" style="width:100%" onclick="doLogin()" ${loggingIn ? "disabled" : ""}>${loggingIn ? "Logging in..." : "Log In"}</button>
       <button class="sec" style="width:100%;margin-top:8px" onclick="syncNow()" ${syncing ? "disabled" : ""}>🔄 Sync accounts</button>
       <div style="text-align:center;margin-top:6px">${syncLabel()}</div>
+      <div style="text-align:center;margin-top:10px"><button class="del" onclick="forgotPass()">Forgot password?</button></div>
     </div>
   `;
+}
+
+function forgotPass(){
+  var u = document.getElementById("login-user");
+  var name = u ? u.value.trim().toLowerCase() : "";
+  if(name === "admin"){
+    alert("The admin password can't be reset from this screen.\n\nOpen your Google Apps Script project and set a new admin password there (or run your reset function), then log in with it.");
+  } else {
+    alert("Please ask your admin to reset your password.\n\nThe admin can do this from the Staff & Accounts tab by tapping 'Reset password' next to your name.");
+  }
 }
 
 function doLogin(){
@@ -306,7 +340,7 @@ function doLogin(){
   refresh();
 
   var authUrl = API_URL + "?action=login&user=" + encodeURIComponent(u) + "&pass=" + encodeURIComponent(p) + "&t=" + Date.now();
-  fetch(authUrl)
+  tfetch(authUrl)
     .then(function(r){ return r.json(); })
     .then(function(res){
       loggingIn = false;
@@ -359,12 +393,14 @@ function dist(a,b,c,d){
   return 2 * R * Math.asin(Math.sqrt(h));
 }
 
-function getPos(cb){
+// precise=true: fresh high-accuracy fix (used when setting the workplace / manual check)
+// precise=false: accepts a position up to 60s old and skips high-accuracy mode (fast)
+function getPos(cb, precise){
   if(!navigator.geolocation) return cb("This browser does not support location.");
   navigator.geolocation.getCurrentPosition(
     function(p){ cb(null, p); },
     function(e){ cb(e.code === 1 ? "Location permission denied." : "Could not get your location."); },
-    {enableHighAccuracy: true, timeout: 12000, maximumAge: 0}
+    {enableHighAccuracy: !!precise, timeout: 8000, maximumAge: precise ? 0 : 60000}
   );
 }
 
@@ -374,12 +410,14 @@ function checkLoc(){
   getPos(function(err, p){
     GPS = err ? {err: err} : {d: dist(p.coords.latitude, p.coords.longitude, ST.loc.lat, ST.loc.lng), t: Date.now()};
     render();
-  });
+  }, true);
 }
 
 function gate(fn){
   if(!ST.loc.on){ fn(); return; }
   if(date !== today()){ alert("With location lock on, attendance can only be marked for today."); return; }
+  // Reuse a recent successful check so repeated taps are instant
+  if(GPS && GPS.d !== undefined && GPS.d <= ST.loc.r && Date.now() - GPS.t < 60000){ fn(); return; }
   getPos(function(err, p){
     if(err){ GPS = {err: err}; render(); alert(err); return; }
     var d = dist(p.coords.latitude, p.coords.longitude, ST.loc.lat, ST.loc.lng);
@@ -405,7 +443,7 @@ function setOffice(){
     var lat = p.coords.latitude, lng = p.coords.longitude;
     commit(function(S){ S.loc.lat = lat; S.loc.lng = lng; });
     alert("Workplace location set.");
-  });
+  }, true);
 }
 
 function setRadius(v){
@@ -487,6 +525,20 @@ function addStaffAndAccount(){
   alert("Staff member and account created.");
 }
 
+function resetStaffPass(id){
+  var uname = null;
+  for(var u in ST.accounts){ if(ST.accounts[u].staffId === id) uname = u; }
+  if(!uname){ alert("No account found for this staff member."); return; }
+  var np = prompt("Enter a new password for " + uname + ":");
+  if(np === null) return;
+  np = np.trim();
+  if(np.length < 4){ alert("Password must be at least 4 characters."); return; }
+  commit(function(S){
+    if(S.accounts[uname]) S.accounts[uname].pass = np;
+  });
+  alert("Password updated for " + uname + ".");
+}
+
 function delStaff(id){
   if(!confirm("Remove this staff member, their account, and attendance records?")) return;
   commit(function(S){
@@ -518,7 +570,7 @@ function changeAdminPass(){
   if(n !== c){ alert("New passwords do not match."); return; }
   if(n === o){ alert("New password must be different from the current one."); return; }
   pwBusy = true; render();
-  fetch(API_URL, {
+  tfetch(API_URL, {
     method: "POST",
     headers: { "Content-Type": "text/plain;charset=utf-8" },
     body: JSON.stringify({ action: "changepass", user: currentUser.username, oldPass: o, newPass: n })
@@ -594,7 +646,7 @@ function vStaff(){
         upass = ST.accounts[u].pass;
       }
     }
-    return '<div class="card row"><div class="grow"><div class="name">'+esc(p.name)+'</div><div class="mut">Role: '+esc(p.role||"—")+' | Username: <b>'+esc(uname)+'</b> | Password: <b>'+esc(upass)+'</b></div></div><button class="del" onclick="delStaff(\''+p.id+'\')">Remove</button></div>';
+    return '<div class="card row"><div class="grow"><div class="name">'+esc(p.name)+'</div><div class="mut">Role: '+esc(p.role||"—")+' | Username: <b>'+esc(uname)+'</b> | Password: <b>'+esc(upass)+'</b></div></div><button class="sec" onclick="resetStaffPass(\''+p.id+'\')">Reset password</button><button class="del" onclick="delStaff(\''+p.id+'\')">Remove</button></div>';
   }).join("");
 }
 
@@ -636,7 +688,7 @@ function vMyPortal(){
 
 function render(){
   if(!currentUser){ renderAuth(); return; }
-  var html = '<div class="top-bar"><h1>Staff Attendance</h1><div class="row">'+syncLabel()+'<button class="sec" onclick="syncNow()" '+(syncing?"disabled":"")+'>🔄 Sync'+(queue.length?' ('+queue.length+')':'')+'</button><button class="sec" onclick="logout()">Log out ('+esc(currentUser.name)+')</button></div></div>';
+  var html = '<div class="top-bar"><h1>Staff Attendance</h1><div class="row">'+syncLabel()+'<button class="sec" id="syncbtn" onclick="syncNow()" '+(syncing?"disabled":"")+'>🔄 Sync'+(queue.length?' ('+queue.length+')':'')+'</button><button class="sec" onclick="logout()">Log out ('+esc(currentUser.name)+')</button></div></div>';
   html += '<nav id="nav">'+renderNav()+'</nav><div id="view"></div>';
   document.getElementById("app").innerHTML = html;
 
